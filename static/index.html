@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arduino Sensor Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      margin: 0;
+      padding: 1rem 1.5rem;
+      background: #0f1117;
+      color: #e6e8ee;
+    }
+
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      font-size: 1.25rem;
+      margin: 0;
+    }
+
+    #status {
+      font-size: 0.85rem;
+      padding: 0.15rem 0.6rem;
+      border-radius: 999px;
+    }
+
+    #status.live {
+      background: #10391f;
+      color: #4ade80;
+    }
+
+    #status.down {
+      background: #3a1414;
+      color: #f87171;
+    }
+
+    #clock {
+      font-variant-numeric: tabular-nums;
+      opacity: 0.7;
+      font-size: 0.85rem;
+    }
+
+    .controls {
+      margin-left: auto;
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    select,
+    button {
+      background: #1a1d27;
+      color: #e6e8ee;
+      border: 1px solid #2a2e3c;
+      border-radius: 8px;
+      padding: 0.35rem 0.7rem;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+
+    button:hover,
+    select:hover {
+      border-color: #4b5168;
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.75rem;
+      margin: 1rem 0;
+    }
+
+    .card {
+      background: #1a1d27;
+      border-radius: 10px;
+      padding: 0.75rem 1rem;
+    }
+
+    .card .label {
+      font-size: 0.75rem;
+      opacity: 0.6;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .card .value {
+      font-size: 1.5rem;
+      font-variant-numeric: tabular-nums;
+      margin-top: 0.2rem;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+
+    .chart-box {
+      background: #1a1d27;
+      border-radius: 10px;
+      padding: 0.75rem;
+      height: 280px;
+    }
+
+    @media (max-width: 800px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <h1>Live Arduino Sensor Data</h1>
+    <span id="status" class="down">connecting…</span>
+    <div class="controls">
+      <span id="clock"></span>
+      <select id="range" title="Time range">
+        <option value="live">Live</option>
+        <option value="5m">Last 5 min</option>
+        <option value="1h">Last hour</option>
+        <option value="24h">Last 24 hours</option>
+      </select>
+      <button id="export">Export CSV</button>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card">
+      <div class="label">Temperature (AHT20)</div>
+      <div class="value" id="c_temp">–</div>
+    </div>
+    <div class="card">
+      <div class="label">Humidity</div>
+      <div class="value" id="c_humid">–</div>
+    </div>
+    <div class="card">
+      <div class="label">MPU Temp</div>
+      <div class="value" id="c_mpu">–</div>
+    </div>
+    <div class="card">
+      <div class="label">Points shown</div>
+      <div class="value" id="c_count">–</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="chart-box"><canvas id="chartTemp"></canvas></div>
+    <div class="chart-box"><canvas id="chartHumid"></canvas></div>
+    <div class="chart-box"><canvas id="chartAccel"></canvas></div>
+    <div class="chart-box"><canvas id="chartGyro"></canvas></div>
+  </div>
+
+  <script>
+    const MAX_POINTS = 120;          // rolling window shown in live mode
+    const RANGE_SECONDS = { "5m": 300, "1h": 3600, "24h": 86400 };
+    const RANGE_REFRESH_MS = 5000;   // how often range views re-fetch
+    let lastId = 0;                  // highest reading id we've drawn (dedupe)
+    let mode = "live";               // "live" or "range"
+    let currentKey = null;           // selected range key when mode === "range"
+    let rangeTimer = null;
+
+    Chart.defaults.color = "#9aa0b4";
+    Chart.defaults.borderColor = "#2a2e3c";
+    Chart.defaults.animation = false;
+
+    function makeChart(canvasId, title, series) {
+      const ctx = document.getElementById(canvasId);
+      return new Chart(ctx, {
+        type: "line",
+        data: {
+          labels: [],
+          datasets: series.map(s => ({
+            label: s.label, data: [], borderColor: s.color,
+            borderWidth: 1.5, pointRadius: 0, tension: 0.2,
+          })),
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: { title: { display: true, text: title }, legend: { display: series.length > 1 } },
+          scales: { x: { ticks: { maxTicksLimit: 6 } } },
+          interaction: { intersect: false, mode: "index" },
+        },
+      });
+    }
+
+    const chartTemp = makeChart("chartTemp", "Temperature (°C)", [{ label: "temp", color: "#f87171" }]);
+    const chartHumid = makeChart("chartHumid", "Humidity (% RH)", [{ label: "humidity", color: "#60a5fa" }]);
+    const chartAccel = makeChart("chartAccel", "Accelerometer (g)", [
+      { label: "aX", color: "#f59e0b" }, { label: "aY", color: "#34d399" }, { label: "aZ", color: "#a78bfa" },
+    ]);
+    const chartGyro = makeChart("chartGyro", "Gyroscope (°/s)", [
+      { label: "gX", color: "#f59e0b" }, { label: "gY", color: "#34d399" }, { label: "gZ", color: "#a78bfa" },
+    ]);
+
+    const allCharts = [chartTemp, chartHumid, chartAccel, chartGyro];
+
+    function clearCharts() {
+      allCharts.forEach(c => {
+        c.data.labels.length = 0;
+        c.data.datasets.forEach(d => (d.data.length = 0));
+      });
+    }
+
+    function plot(r, trim) {
+      const t = new Date(r.ts).toLocaleTimeString();
+      const series = [
+        [chartTemp, [r.temperature]],
+        [chartHumid, [r.humidity]],
+        [chartAccel, [r.ax, r.ay, r.az]],
+        [chartGyro, [r.gx, r.gy, r.gz]],
+      ];
+      for (const [chart, values] of series) {
+        chart.data.labels.push(t);
+        values.forEach((v, i) => chart.data.datasets[i].data.push(v));
+        if (trim && chart.data.labels.length > MAX_POINTS) {
+          chart.data.labels.shift();
+          chart.data.datasets.forEach(d => d.data.shift());
+        }
+      }
+      updateCards(r);
+    }
+
+    // Live mode: append one streamed reading to the rolling window.
+    function addReading(r) {
+      if (r.id && r.id <= lastId) return;
+      lastId = r.id || lastId;
+      plot(r, true);
+    }
+
+    // Range mode: replace everything with a fetched snapshot.
+    function renderSnapshot(rows) {
+      clearCharts();
+      rows.forEach(r => plot(r, false));
+      if (rows.length) lastId = Math.max(lastId, rows[rows.length - 1].id || 0);
+      scheduleRedraw();
+    }
+
+    function updateCards(r) {
+      document.getElementById("c_temp").textContent = fmt(r.temperature, "°C");
+      document.getElementById("c_humid").textContent = fmt(r.humidity, "%");
+      document.getElementById("c_mpu").textContent = fmt(r.mpu_temp, "°C");
+      document.getElementById("c_count").textContent =
+        chartTemp.data.labels.length.toLocaleString();
+    }
+
+    function fmt(v, unit) {
+      return (v == null) ? "–" : `${v.toFixed(2)} ${unit}`;
+    }
+
+    function rangeStartIso(key) {
+      return new Date(Date.now() - RANGE_SECONDS[key] * 1000).toISOString();
+    }
+
+    async function loadRange(key) {
+      const start = encodeURIComponent(rangeStartIso(key));
+      const res = await fetch(`/api/readings?start=${start}&max_points=300`);
+      renderSnapshot(await res.json());
+    }
+
+    // --- Range selector ---
+    document.getElementById("range").addEventListener("change", async (e) => {
+      const v = e.target.value;
+      if (rangeTimer) { clearInterval(rangeTimer); rangeTimer = null; }
+
+      if (v === "live") {
+        mode = "live";
+        currentKey = null;
+        lastId = 0;
+        const res = await fetch("/api/readings?limit=120");
+        renderSnapshot(await res.json());   // refill the rolling window
+      } else {
+        mode = "range";
+        currentKey = v;
+        await loadRange(v);
+        rangeTimer = setInterval(() => loadRange(v), RANGE_REFRESH_MS);
+      }
+    });
+
+    // CSV export (respects the selected range)
+    document.getElementById("export").addEventListener("click", () => {
+      let url = "/api/export.csv";
+      if (mode === "range" && currentKey) {
+        url += `?start=${encodeURIComponent(rangeStartIso(currentKey))}`;
+      }
+      window.location = url;
+    });
+
+    let redraw = false;
+    function scheduleRedraw() {
+      if (redraw) return;
+      redraw = true;
+      requestAnimationFrame(() => {
+        [chartTemp, chartHumid, chartAccel, chartGyro].forEach(c => c.update());
+        redraw = false;
+      });
+    }
+
+    // WebSocket with auto-reconnect
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const status = document.getElementById("status");
+
+      ws.onopen = () => { status.textContent = "live"; status.className = "live"; };
+      ws.onmessage = (ev) => {
+        if (mode !== "live") return;     // range views are snapshot-driven
+        addReading(JSON.parse(ev.data));
+        scheduleRedraw();
+      };
+      ws.onclose = () => {
+        status.textContent = "disconnected — retrying"; status.className = "down";
+        setTimeout(connect, 2000);
+      };
+      ws.onerror = () => ws.close();
+    }
+
+    setInterval(() => {
+      document.getElementById("clock").textContent = new Date().toLocaleString();
+    }, 1000);
+
+    connect();
+  </script>
+</body>
+
+</html>
